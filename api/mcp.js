@@ -1,6 +1,8 @@
 // Minimal MCP server (Streamable HTTP, JSON responses) for Interakt WhatsApp.
 // Env: INTERAKT_API_KEY (from Interakt > Settings > Developer Settings), CONNECTOR_SECRET.
 
+import { recordSend, getMessages, phoneHistory, campaignReport, recent } from "../lib/store.js";
+
 const INTERAKT = "https://api.interakt.ai/v1/public";
 
 const TOOLS = [
@@ -69,6 +71,38 @@ const TOOLS = [
     },
   },
   {
+    name: "get_message_status",
+    description:
+      "Delivery status (Queued/Sent/Delivered/Read/Failed, timestamps, failure reason and error code) for message ids, or the recent message history of one phone number.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message_ids: { type: "array", items: { type: "string" } },
+        phone: { type: "string" },
+        limit: { type: "number", default: 20 },
+      },
+    },
+  },
+  {
+    name: "campaign_report",
+    description:
+      "Aggregate delivery report for every message sent with a given callback_data tag: counts by status plus the failed numbers with reasons.",
+    inputSchema: {
+      type: "object",
+      properties: { callback_data: { type: "string" } },
+      required: ["callback_data"],
+    },
+  },
+  {
+    name: "recent_activity",
+    description:
+      "Latest sends and webhook events across all customers (newest first), and when the last webhook arrived. Use list='inbox' for non-status events such as incoming messages or button clicks, if Interakt sends them.",
+    inputSchema: {
+      type: "object",
+      properties: { limit: { type: "number", default: 30 }, list: { type: "string", enum: ["recent", "inbox"], default: "recent" } },
+    },
+  },
+  {
     name: "track_event",
     description: "Log an event against a contact in Interakt (can trigger Interakt event-based campaigns).",
     inputSchema: {
@@ -131,13 +165,35 @@ function templateBody(p, args, rcpt = {}) {
   return out;
 }
 
+async function remember(p, args, rcpt, res) {
+  try {
+    return await recordSend({
+      id: res.id, phone: p.countryCode + p.phoneNumber, template: args.template_name,
+      callback: args.callback_data, bodyValues: rcpt?.body_values ?? args.body_values,
+    });
+  } catch (e) {
+    console.error("recordSend failed", e);
+    return false;
+  }
+}
+
 async function callTool(name, args = {}) {
   switch (name) {
     case "send_whatsapp_template": {
       const p = normalizePhone(args.phone);
       const res = await interakt("/message/", templateBody(p, args));
-      return { sent_to: p.countryCode + p.phoneNumber, message_id: res.id ?? null, response: res };
+      const tracked = await remember(p, args, null, res);
+      return { sent_to: p.countryCode + p.phoneNumber, message_id: res.id ?? null, status_tracking: tracked, response: res };
     }
+    case "get_message_status": {
+      if (args.message_ids?.length) return { messages: await getMessages(args.message_ids) };
+      if (args.phone) return await phoneHistory(normalizePhone(args.phone).countryCode + normalizePhone(args.phone).phoneNumber, args.limit || 20);
+      throw new Error("Pass message_ids or phone");
+    }
+    case "campaign_report":
+      return await campaignReport(args.callback_data);
+    case "recent_activity":
+      return await recent(Math.min(args.limit || 30, 200), args.list === "inbox" ? "inbox" : "recent");
     case "send_whatsapp_template_bulk": {
       const list = args.recipients || [];
       if (list.length > 100) throw new Error("Max 100 recipients per call");
@@ -150,6 +206,7 @@ async function callTool(name, args = {}) {
           if (seen.has(k)) { results.push({ phone: r.phone, status: "skipped_duplicate" }); continue; }
           seen.add(k);
           const res = await interakt("/message/", templateBody(p, args, r));
+          await remember(p, args, r, res);
           results.push({ phone: k, status: "sent", message_id: res.id ?? null });
         } catch (e) {
           results.push({ phone: r.phone, status: "failed", error: String(e.message || e) });
@@ -183,7 +240,7 @@ async function handleRpc(msg) {
     return ok({
       protocolVersion: params?.protocolVersion || "2025-06-18",
       capabilities: { tools: {} },
-      serverInfo: { name: "interakt-whitekailash", version: "1.0.0" },
+      serverInfo: { name: "interakt-whitekailash", version: "1.1.0" },
     });
   }
   if (method === "ping") return ok({});
